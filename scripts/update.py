@@ -187,13 +187,13 @@ def recent_539(content):
     return rows
 
 
-def official_tw539():
+def official_tw539(months):
     """Query Taiwan Lottery's public Daily539Result endpoint month by month."""
     rows = []
     context = ssl.create_default_context()
     if hasattr(ssl, 'VERIFY_X509_STRICT'):
         context.verify_flags &= ~ssl.VERIFY_X509_STRICT
-    for month in range(1, TODAY.month + 1):
+    for month in months:
         url = ('https://api.taiwanlottery.com/TLCAPIWeB/Lottery/'
                'Daily539Result?period&month=2026-%02d&pageSize=31' % month)
         request = urllib.request.Request(url, headers={
@@ -234,6 +234,79 @@ def official_tw539():
     return rows
 
 
+def fallback_tw539():
+    from bs4 import BeautifulSoup
+    sources = [
+        ('https://lottoboard.com/539/2026/', 'board'),
+        ('https://lotto.novice.tw/game/daily539?p=1&y=2026', 'novice'),
+    ]
+    results = []
+    for url, kind in sources:
+        found = {}
+        try:
+            soup = BeautifulSoup(fetch(url), 'html.parser')
+            for tr in soup.select('tr'):
+                cells = [c.get_text(' ', strip=True) for c in tr.find_all('td', recursive=False)]
+                if len(cells) < 3:
+                    continue
+                period = re.fullmatch(r'(?:第\s*)?(115000\d{3})(?:\s*期)?', cells[0])
+                day = re.match(r'^(2026)[/-](\d{1,2})[/-](\d{1,2})(?:\s*[（(][一二三四五六日][）)])?$', cells[1])
+                if not period or not day:
+                    continue
+                raw = cells[2]
+                if not re.fullmatch(r'[\d\s,，]+', raw):
+                    continue
+                nums = re.findall(r'\d+', raw)
+                if len(nums) == 1 and len(nums[0]) == 10:
+                    nums = re.findall(r'\d{2}', nums[0])
+                try:
+                    row = validate('tw539', {'draw_no': period[1], 'draw_date': dt.date(*map(int, day.groups())).isoformat(), 'numbers': nums})
+                except ValueError:
+                    continue
+                if row['draw_no'] in found and found[row['draw_no']] != row:
+                    raise ValueError('conflicting duplicate period')
+                found[row['draw_no']] = row
+            if not found:
+                raise ValueError('no parseable table rows')
+            print('tw539 fallback %s: %d draws' % (kind, len(found)), flush=True)
+        except Exception as error:
+            print('WARNING tw539 fallback %s: %s' % (kind, error), flush=True)
+            found = {}
+        results.append(found)
+    # Require two independent published tables to agree before adding fallback rows.
+    agreed = [row for key, row in results[0].items() if results[1].get(key) == row]
+    print('tw539 fallback: %d matching draws' % len(agreed), flush=True)
+    return agreed
+
+
+def sync_tw539():
+    path = ROOT / 'tw539.json'
+    existing = json.loads(path.read_text(encoding='utf-8')) if path.exists() else []
+    dates = {dt.date.fromisoformat(r['draw_date']) for r in existing}
+    expected_end = TODAY if dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).hour >= 21 else TODAY - dt.timedelta(days=1)
+    day = dt.date(2026, 1, 1)
+    missing = set()
+    while day <= expected_end and day.year == 2026:
+        if day.weekday() != 6 and day not in dates:
+            missing.add(day.month)
+        day += dt.timedelta(days=1)
+    months = sorted(missing | {TODAY.month}, reverse=True)
+    rows = []
+    for month in months:
+        try:
+            rows.extend(official_tw539([month]))
+        except Exception as error:
+            print('WARNING tw539 month %02d: %s' % (month, error), flush=True)
+            if '403' in str(error):
+                break
+    by_period = {r['draw_no']: validate('tw539', r) for r in rows}
+    available = dates | {dt.date.fromisoformat(r['draw_date']) for r in by_period.values()}
+    if not rows or any((expected_end - dt.timedelta(days=i)).weekday() != 6 and (expected_end - dt.timedelta(days=i)).year == 2026 and (expected_end - dt.timedelta(days=i)) not in available for i in range(14)) or missing - {dt.date.fromisoformat(r['draw_date']).month for r in by_period.values()}:
+        for r in fallback_tw539():
+            by_period.setdefault(r['draw_no'], r)
+    return list(by_period.values())
+
+
 def fetch_rows(game):
     override = os.getenv(game.upper() + '_FEED_URL', '').strip()
     if override:
@@ -264,7 +337,7 @@ def fetch_rows(game):
         return list(by_date.values())
     if game == 'hk6':
         return hk_archive(fetch('https://lottery.hk/en/mark-six/results/2026'))
-    return official_tw539()
+    return sync_tw539()
 
 
 def update(game):
@@ -286,6 +359,13 @@ def update(game):
                 continue
             current[new['draw_no']] = new
         result = sorted(current.values(), key=lambda r: (r['draw_date'], r['draw_no']), reverse=True)
+        if game == 'tw539':
+            end = TODAY if dt.datetime.now(dt.timezone(dt.timedelta(hours=8))).hour >= 21 else TODAY - dt.timedelta(days=1)
+            dates539 = {dt.date.fromisoformat(r['draw_date']) for r in result}
+            recent = [end - dt.timedelta(days=i) for i in range(14)]
+            absent = [d.isoformat() for d in recent if d.year == 2026 and d.weekday() != 6 and d not in dates539]
+            if absent:
+                print('::warning::tw539 expected dates not yet covered: ' + ', '.join(absent), flush=True)
         if game == 'ca5':
             start = dt.date(2026, 1, 1)
             # California drawing happens in local Pacific time; do not require today's result yet.
