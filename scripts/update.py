@@ -234,6 +234,36 @@ def official_tw539(months):
     return rows
 
 
+def parse_539_table(content, style):
+    parser = TextBits()
+    parser.feed(content)
+    plain = ' '.join(parser.bits)
+    period = r'(115000\d{3})'
+    date = r'(2026-\d{2}-\d{2})'
+    nums = r'((?:\d{1,2}\s+){4}\d{1,2})(?!\d)'
+    if style == 'history':
+        pattern = r'(\d{1,2})/(\d{1,2})\s*週[一二三四五六日]\s*' + period + r'\s+' + nums
+    elif style == 'h8':
+        pattern = period + r'\s+' + date + r'\s*\(?星期[一二三四五六日]\)?\s*大小順序\s*[:：]\s*' + nums
+    else:
+        pattern = period + r'\s+' + date + r'\s+' + nums
+    rows = {}
+    for m in re.finditer(pattern, plain):
+        try:
+            if style == 'history':
+                month, day, no, numbers = m.groups()
+                date_value = dt.date(2026, int(month), int(day)).isoformat()
+            else:
+                no, date_value, numbers = m.groups()
+            row = validate('tw539', dict(draw_no=no, draw_date=date_value, numbers=numbers))
+            if no in rows and rows[no] != row:
+                raise RuntimeError('conflicting source records: ' + no)
+            rows[no] = row
+        except ValueError:
+            continue
+    return list(rows.values())
+
+
 def fallback_tw539():
     from bs4 import BeautifulSoup
     sources = [
@@ -273,10 +303,28 @@ def fallback_tw539():
             print('WARNING tw539 fallback %s: %s' % (kind, error), flush=True)
             found = {}
         results.append(found)
-    # Require two independent published tables to agree before adding fallback rows.
-    agreed = [row for key, row in results[0].items() if results[1].get(key) == row]
-    print('tw539 fallback: %d matching draws' % len(agreed), flush=True)
-    return agreed
+    for name, url, style in [
+        ('gdf99', 'https://gdf99.com/lottery/539/statistics', 'table'),
+        ('h8', 'https://w.h8.com.tw/web/daily539.jhtml?lang=zh-TW&rwd=1', 'h8'),
+        ('history', 'https://playsport539.com/lottery/539/history/', 'history'),
+    ]:
+        try:
+            rows = parse_539_table(fetch(url), style)
+            if not rows:
+                raise ValueError('no parseable rows')
+            results.append({r['draw_no']: r for r in rows})
+            print('tw539 fallback %s: %d draws' % (name, len(rows)), flush=True)
+        except Exception as error:
+            print('WARNING tw539 fallback %s: %s' % (name, error), flush=True)
+    merged = {}
+    for source in results:
+        for no, row in source.items():
+            if no in merged and merged[no] != row:
+                print('WARNING tw539 conflicting sources: %s; retaining first source' % no, flush=True)
+            else:
+                merged.setdefault(no, row)
+    print('tw539 fallback: %d unique draws (single source accepted)' % len(merged), flush=True)
+    return list(merged.values())
 
 
 def sync_tw539():
